@@ -51,16 +51,32 @@ with tab_orphans:
     if st.button("Scan for orphans"):
         with st.spinner("Listing Drive…"):
             st.session_state["_hsa_orphans"] = store.find_orphans()
-    orphans = st.session_state.get("_hsa_orphans", [])
+    orphans = st.session_state.get("_hsa_orphans")  # None until something has scanned
     if orphans:
         st.error(f"{len(orphans)} orphaned file(s).")
         for f in orphans:
-            st.write(f"- `{f['name']}` in `{f.get('folder', '?')}`")
-        st.info(
-            "Queue them below by choosing **Orphaned files** as the source, then confirm "
-            "each one as usual."
-        )
-    else:
+            copy = f" — exact copy of `{f['copy_of']}`" if f.get("copy_of") else ""
+            st.write(f"- `{f['name']}` in `{f.get('folder', '?')}`{copy}")
+        copies = sum(1 for f in orphans if f.get("copy_of"))
+        if copies:
+            st.info(
+                f"{copies} of these are already filed on a receipt. Importing them would "
+                "claim the same expense twice, so move them out of the way instead."
+            )
+            if st.button(f"Move {copies} exact copies to _archive"):
+                try:
+                    moved = store.archive_orphan_copies()
+                except Exception as exc:  # noqa: BLE001
+                    st.error(f"Failed: {exc}")
+                else:
+                    store.flash(f"Moved {moved} duplicate file(s) to _archive.")
+                    st.rerun()
+        if copies < len(orphans):
+            st.info(
+                "To index the files that are not copies, choose **Orphaned files** as the "
+                "source under **Scan a folder**, then confirm each one as usual."
+            )
+    elif orphans is not None:
         st.success("No orphans. Every Drive file has an index row.")
 
 # --- folder scan -----------------------------------------------------------
@@ -91,7 +107,7 @@ with tab_scan:
         _, drive = store.clients()
         with st.spinner("Listing files…"):
             if source == "Orphaned files":
-                files = store.find_orphans()
+                files = [f for f in store.find_orphans() if not f.get("copy_of")]
             else:
                 files = drive.list_folder(folder_id)
         files = [f for f in files if f["id"] not in indexed_ids][: int(limit)]

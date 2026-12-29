@@ -29,7 +29,7 @@ class DriveClient:
     # -- folders ------------------------------------------------------------
 
     @retry()
-    def _query(self, q: str, fields: str = "files(id,name,mimeType,parents,webViewLink)") -> list[dict]:
+    def _query(self, q: str, fields: str = "files(id,name,mimeType,parents,webViewLink,md5Checksum)") -> list[dict]:
         out, token = [], None
         while True:
             resp = (

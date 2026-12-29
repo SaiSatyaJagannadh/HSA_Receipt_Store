@@ -2,10 +2,14 @@
 mirrors into SQLite. Every page uses this instead of touching clients directly.
 """
 
+import functools
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from decimal import Decimal
 
 import streamlit as st
+from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
 
 from . import cache, config, ledger
 from .drive import DriveClient
@@ -178,6 +182,48 @@ def contributions(refresh: bool = False) -> list[Contribution]:
 
 # --- writes ----------------------------------------------------------------
 
+_write_lock = threading.Lock()
+
+
+def _uninterrupted(fn):
+    """Run a Drive-then-Sheets operation to completion once it has started.
+
+    Streamlit stops a running script at its next session_state access whenever the
+    user clicks anything else, closes the tab or double-clicks Save. `clients()`
+    and `clear()` both touch session_state, so a stop landed between the upload and
+    the row: files in Drive, nothing in the Sheet, and no error, because the stop is
+    a BaseException. Streamlit only interrupts its own script thread, so the work
+    happens on another one.
+
+    The lock makes a second click wait for the first. Never call one decorated
+    function from another: it would deadlock.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        ctx = get_script_run_ctx(suppress_warning=True)
+
+        def work():
+            if ctx:
+                add_script_run_ctx(ctx=ctx)
+            with _write_lock:
+                return fn(*args, **kwargs)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(work).result()
+
+    return wrapper
+
+
+def _refuse_refiled(receipt: Receipt) -> None:
+    """The page checked for duplicates before the lock; a double-click files the
+    same receipt while this one waits, and two rows is the same dollars twice."""
+    if ledger.is_duplicate(receipts(refresh=True), receipt.file_hash):
+        raise ValueError(
+            "this receipt was already filed, probably by an earlier click. "
+            "Nothing was saved twice."
+        )
+
 
 def save_receipt(receipt: Receipt) -> None:
     sheets, _ = clients()
@@ -265,6 +311,7 @@ def canonical_filename(receipt: Receipt, original_name: str) -> str:
     return f"{day}__{slugify(receipt.provider)}__{amount}__{short_hash(receipt.file_hash)}.{ext}"
 
 
+@_uninterrupted
 def commit_receipt(
     receipt: Receipt,
     original_bytes: bytes,
@@ -281,6 +328,7 @@ def commit_receipt(
     If the Sheets write fails after a successful upload, the Drive files are left
     in place and detected as orphans on next launch (see `find_orphans`).
     """
+    _refuse_refiled(receipt)
     _, drive = clients()
     folder = _home_folder(drive, receipt)
     filename = canonical_filename(receipt, original_name)
@@ -309,6 +357,7 @@ def _all_file_ids(receipt: Receipt) -> list[str]:
     return [i for i in [receipt.drive_file_id, *receipt.extra_file_ids] if i]
 
 
+@_uninterrupted
 def attach_pages(receipt: Receipt, pages: list[tuple[bytes, str]], reason: str = "") -> Receipt:
     """Add more photos to a receipt that is already filed.
 
@@ -352,6 +401,7 @@ class LastPage(ValueError):
     """Refusing to detach the only page a receipt has."""
 
 
+@_uninterrupted
 def detach_page(receipt: Receipt, file_id: str, reason: str = "") -> Receipt:
     """Remove one page from a receipt — for the photo that was simply wrong.
 
@@ -397,10 +447,12 @@ def detach_page(receipt: Receipt, file_id: str, reason: str = "") -> Receipt:
     return receipt
 
 
+@_uninterrupted
 def adopt_receipt(receipt: Receipt, drive_file_id: str, original_name: str) -> Receipt:
     """Index a file that is already in Drive: rename it canonically, move it into
     its year folder, then append the row. Used by Bulk Import and orphan repair —
     the bytes are never re-uploaded."""
+    _refuse_refiled(receipt)
     _, drive = clients()
     filename = canonical_filename(receipt, original_name)
     updated = drive.rename(drive_file_id, filename)
@@ -408,6 +460,7 @@ def adopt_receipt(receipt: Receipt, drive_file_id: str, original_name: str) -> R
     receipt.drive_file_id = drive_file_id
     receipt.drive_link = updated.get("webViewLink", "")
     save_receipt(receipt)
+    _forget_orphans()
     audit("adopt.done", receipt_id=receipt.receipt_id, drive_file_id=drive_file_id)
     return receipt
 
@@ -417,6 +470,7 @@ def _home_folder(drive: DriveClient, receipt: Receipt) -> str:
     return drive.year_folder(year)
 
 
+@_uninterrupted
 def archive_receipt(receipt: Receipt, reason: str = "") -> Receipt:
     """Soft delete: flag the row and move the file to _archive. Never hard-deleted."""
     _, drive = clients()
@@ -431,6 +485,7 @@ def archive_receipt(receipt: Receipt, reason: str = "") -> Receipt:
     return receipt
 
 
+@_uninterrupted
 def restore_receipt(receipt: Receipt, reason: str = "") -> Receipt:
     """Undo an archive: clear the flag and move the file back to its year folder.
 
@@ -451,13 +506,43 @@ def restore_receipt(receipt: Receipt, reason: str = "") -> Receipt:
 # --- integrity -------------------------------------------------------------
 
 
+def _forget_orphans() -> None:
+    """Make the dashboard look again instead of repeating a repaired warning."""
+    st.session_state.pop("_hsa_orphans_checked", None)
+    st.session_state.pop("_hsa_orphans", None)
+
+
 def find_orphans() -> list[dict]:
-    """Drive files with no matching row in the Sheet — i.e. a half-finished save."""
+    """Drive files with no matching row in the Sheet — i.e. a half-finished save.
+
+    An orphan whose bytes match a filed document carries that document's name as
+    `copy_of`. It is a leftover from a save that was retried, and importing it
+    would claim the same expense twice.
+    """
     _, drive = clients()
     # Extra pages are indexed too — otherwise page 2 of every multi-page
     # receipt is reported as an orphan on every launch, forever.
     indexed = {i for r in receipts() for i in _all_file_ids(r)}
-    return [f for f in drive.list_all_receipt_files() if f["id"] not in indexed]
+    files = drive.list_all_receipt_files()
+    filed = {f["md5Checksum"]: f["name"] for f in files if f["id"] in indexed and f.get("md5Checksum")}
+    return [
+        {**f, "copy_of": filed.get(f.get("md5Checksum"))} for f in files if f["id"] not in indexed
+    ]
+
+
+@_uninterrupted
+def archive_orphan_copies() -> int:
+    """Move orphans that duplicate a filed document to `_archive/`. Never deletes."""
+    receipts(refresh=True)
+    if reason := offline_reason():
+        raise RuntimeError(f"could not read the live index ({reason})")
+    copies = [f for f in find_orphans() if f["copy_of"]]
+    _, drive = clients()
+    for f in copies:
+        drive.move(f["id"], drive.archive_folder())
+    _forget_orphans()
+    audit("orphans.copies_archived", count=len(copies))
+    return len(copies)
 
 
 def rebuild_cache() -> int:
